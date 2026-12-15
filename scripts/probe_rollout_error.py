@@ -38,7 +38,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--img-size", type=int, default=112)
     ap.add_argument("--n-pairs", type=int, default=30)
-    ap.add_argument("--policy", type=str, default="pusht/lewm")
+    ap.add_argument("--policy", type=str, default="pusht/lewm-v2-final")
     ap.add_argument("--max-k", type=int, default=5)
     args = ap.parse_args()
 

@@ -22,7 +22,7 @@
 | 全项目审计（代码/配置/实验设计） | 无推翻 94% 的 Bug；发现口径错误 + 配置风险，见 §0.5 | ✅ 2026-12-15 |
 | v2 产物隔离（防误续训覆盖） | `checkpoints/pusht/lewm` → `checkpoints/pusht/lewm-v2-final` | ✅ 2026-12-15 |
 | v1.5 数据管线 D1–D4 | 112px 文件 7.25GB；数据上限 4.39→~17-19 it/s；语义等价已验证；**局部化采样被否决**（扭曲 SIGReg），见 §8.7 | ✅ 2026-12-15 |
-| D7 pusht random 基线 | **4.0%（2/50）**，seed 42，`data/pusht-random/` → v1 的 4% 与随机无异 | ✅ 2026-12-15 |
+| D7 pusht random 基线 | **4.0%（2/50）/ 8.0%（4/50）**，同为 seed 42、同一组 episode（上游 `RandomPolicy()` 未设 seed，动作不可复现）→ v1 的 4% 与随机无异 | ✅ 2026-12-15 |
 | 消融补齐（MULTISTEP=0 / v0 从零 / 多 seed 重评） | 见 §6 | ⏸ 待排期（需训练资源） |
 | README 消融表 + 发布 | 按 §6 清单执行，口径按 §0.5 更正 | ⏸ 待消融补齐后 |
 
@@ -70,7 +70,15 @@
 12. `eval.py` 结果写到 `data/<task>/`（random 策略写到仓库根目录）：重复评测覆盖视频、追加结果文件，至今靠手动改目录名保存。
 13. Dashboard：LR 面板画的是 `param_groups[0]`（encoder 组 5e-5，注释误写为 heads 组）；"Train vs Val"图 train/val 的 epoch 轴错开一格。
 14. 根目录 `wandb_resume.json` 非 notebook 生成，来源不明。
-15. `mods/`、`scripts/`、v2 notebook、本文档均未入 git；v2 checkpoint 的 `config.json` 依赖 `mods.timm_encoder.TimmViTEncoder`。
+15. ~~`mods/`、`scripts/`、v2 notebook、本文档均未入 git~~ → 已提交到分支 `handoff-2026-12-15`（2026-12-15）。
+
+### 审计后续发现与处理（2026-12-15 晚）
+16. **（已修复，本人引入）v1.5 验证集 loader 按升序切 batch**：每个 val batch 只含 1–2 条 episode 的相邻窗口 → batch 统计量失真。训练 #1 实测 `val/sigreg_loss≈42.5`（train≈0.92）；CPU 复核：升序 batch SIGReg=60.1（2 条 episode）vs 打乱后 1.46（122 条）。已改为固定 seed 打乱一次（`mods/episode_data.py`）。**训练 #1 的 `val/sigreg_loss`、`val/loss` 曲线无效**，`val/pred_loss`（逐样本）与训练本身不受影响。
+17. 上游 `eval.py` 的 `RandomPolicy()` 未设 seed：同一组 episode 上 random 基线两次分别为 4% / 8%，须报多次均值。
+18. `stable_pretraining` 通过 Lightning entry point 自动注入 14 个回调（PrintProgressBar、HardwareMonitor、HuggingFaceCheckpoint 等）。已核查均为一次性或低频/后台线程，不是主要开销；需要时可用 `spt.set(default_callbacks={...})` 逐个关闭。
+19. **（已修，下一轮生效）P3-11/13 与 CPU 瓶颈**：`LossHistory` 原每步对 4 个指标 `.cpu()`（每步强制 GPU 同步）→ 改为每 50 步采样；新增逐 epoch 权重快照 `<CKPT_DIR>/epochs/epNN/`（`policy=<TASK>/lewm-<EXP>/epochs/ep05` 可直接评测）；LR 面板画两个参数组；val 横轴改为"已完成 epoch 数"；dashboard 存 `<CKPT_DIR>/training_dashboard.png`。已用模拟 trainer + 临时目录测试。
+20. **（已做）P3-12 统一评测脚本** `scripts/run_eval.py`：每次评测在临时沙箱（软链接 datasets/checkpoints/eval.py/config）里跑，结果整体移到 `data/evals/<policy>-img<size>-seed<k>/`，已存在则拒绝覆盖，成功率追加到 `data/evals/summary.jsonl`（`--summary` 出均值±标准差表）。
+21. **无头运行输出副本**：`scripts/run_notebook_headless.py` 现按单元捕获输出（含图、报错），增量写 `data/runs/<EXP>.ipynb`，并存启动时快照 `<EXP>.source.ipynb`；`--from-log` 可从旧日志还原（训练 #1 用此方式，快照已存 `data/runs/v15-ms0.0-ep10.source.ipynb`）。
 
 ---
 

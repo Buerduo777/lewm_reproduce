@@ -111,7 +111,7 @@ Start with `接手文件-2026-12-15.md` (handoff) and `OPTIMIZATION_PLAN.md` (de
 - **PushT training does NOT use `train.py`.** The v2 / v1.5 pipeline lives in `reproduce-local-pusht.ipynb` (`LeWMModule`: 1-step + 2-step chained loss, two LR groups, step-level warmup+cosine). `eval.py` is unchanged upstream.
 - Long runs are launched headless: `.venv/bin/python scripts/run_notebook_headless.py --set KEY=VALUE` (overrides hyperparameter-cell lines; logs to `data/runs/<EXP_NAME>.log`).
 - Each experiment writes to `$STABLEWM_HOME/checkpoints/<TASK>/lewm-<EXP_NAME>/` (EXP_NAME auto-derived from hyperparameters). The training cell refuses to start on any wandb run id / `last.ckpt` mismatch — always check and report the wandb run id at launch.
-- Final v2 model: `data/checkpoints/pusht/lewm-v2-final` → `python eval.py --config-name=pusht.yaml policy=pusht/lewm-v2-final eval.img_size=112`.
+- Final v2 model: `data/checkpoints/pusht/lewm-v2-final`. Evaluate with `scripts/run_eval.py --policy pusht/lewm-v2-final --img-size 112 --seeds 0 1 2` (isolated per-run dirs under `data/evals/`, never overwrites; raw `eval.py` writes into `data/<task>/` and appends). Never run evals concurrently with training (GPU).
 - `mods/timm_encoder.py` is referenced by checkpoint `config.json` `_target_` — do not rename. `mods/episode_data.py`: episode-level split + batch sampler (keep `run_len=1` for training; >1 distorts SIGReg).
 - `scripts/probe_*.py` = diagnosis/regression probes; `scripts/preprocess_112.py`, `verify_pipeline_equiv.py`, `bench_dataloader.py` = v1.5 data pipeline tools.
 - Known issue kept on purpose for controlled comparison: the timm in21k encoder expects mean=std=0.5 but the pipeline uses ImageNet stats.

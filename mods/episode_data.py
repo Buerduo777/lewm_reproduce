@@ -159,8 +159,13 @@ def build_loaders(
         dataset, train_idx, batch_size, run_len=run_len, run_stride=run_stride, drop_last=True, seed=seed
     )
     train_loader = torch.utils.data.DataLoader(dataset, batch_sampler=train_sampler, **kw)
+    # 验证集：用固定 seed 打乱一次（可复现）。不能按 val_idx 的升序直接切 batch——升序即按 episode 连续，
+    # 一个 batch 全是同一条 episode 的相邻窗口，SIGReg/BN 这类 batch 统计量会严重失真
+    # （2026-12-15 训练 #1 实测：升序时 val/sigreg_loss≈42，而 train≈0.9）。
+    # limit_val_batches<1 时取的也是随机子集，而不是前若干条 episode。
+    val_order = np.random.default_rng(seed + 1).permutation(val_idx)
     val_loader = torch.utils.data.DataLoader(
-        torch.utils.data.Subset(dataset, val_idx.tolist()), batch_size=batch_size, shuffle=False, drop_last=False, **kw
+        torch.utils.data.Subset(dataset, val_order.tolist()), batch_size=batch_size, shuffle=False, drop_last=False, **kw
     )
     info = dict(split=split, n_train=len(train_idx), n_val=len(val_idx), run_len=run_len, run_stride=run_stride,
                 train_idx=train_idx, val_idx=val_idx)

@@ -1,0 +1,393 @@
+# LeWM 笔记本 GPU 低 Epoch 优化方案（pusht）
+
+> 目标：在 RTX 2000 Ada（8GB / 40W）上，用有限算力让 pusht 达到论文水平的成功率（论文 LeWM PushT = **96.0±2.83%**，3 训练 seed × 50 条轨迹；原文档写的"82%"有误，已更正）。
+> 项目卖点定位：**算力/样本效率**，而不是 epoch 数本身。
+>
+> 原文（审计前版本）已存档：`archive/OPTIMIZATION_PLAN.before-audit-2026-12-15.md`。
+
+---
+
+## 0. 当前进度（2026-12-15 审计后更新）
+
+**状态：v2 已完成 ✅（结果可信）→ 审计 ✅ → v1.5 数据管线 D1–D4 ✅ + random 基线 D7 ✅ → 待定：训练排期（见 §9）**
+
+| 里程碑 | 结果 | 状态 |
+|---|---|---|
+| Stage 0 冒烟 | 50 步验证 compile + bs128 + 112px 不炸 | ✅ |
+| v1 主力（5ep 冻结） | eval 0%@224 / 4%@112 → 进入根因诊断 | ✅ |
+| 根因诊断（五连探针） | 锁定：CEM 利用多步 rollout 噪声（adversarial planning） | ✅ |
+| v2 重训（解冻 encoder + 2 步链式损失，10ep @112） | ~11h / 3.3 it/s；132,770 步；wandb `pusht-v2-ep10-bs128-unfrozen-ms-0925-151450` | ✅ |
+| probe 三连门控 | cost-rank 1/64；离线 CEM 0.52 vs 1.57；执行 **17/20=85%**（≥70% ✓） | ✅ |
+| 完整 eval @112（50 episodes，seed 42） | **94.0%（47/50）**；第 5 epoch 末中途快照 88.0%（**非**独立 5ep 训练，见 §0.5） | ✅ |
+| 全项目审计（代码/配置/实验设计） | 无推翻 94% 的 Bug；发现口径错误 + 配置风险，见 §0.5 | ✅ 2026-12-15 |
+| v2 产物隔离（防误续训覆盖） | `checkpoints/pusht/lewm` → `checkpoints/pusht/lewm-v2-final` | ✅ 2026-12-15 |
+| v1.5 数据管线 D1–D4 | 112px 文件 7.25GB；数据上限 4.39→~17-19 it/s；语义等价已验证；**局部化采样被否决**（扭曲 SIGReg），见 §8.7 | ✅ 2026-12-15 |
+| D7 pusht random 基线 | **4.0%（2/50）**，seed 42，`data/pusht-random/` → v1 的 4% 与随机无异 | ✅ 2026-12-15 |
+| 消融补齐（MULTISTEP=0 / v0 从零 / 多 seed 重评） | 见 §6 | ⏸ 待排期（需训练资源） |
+| README 消融表 + 发布 | 按 §6 清单执行，口径按 §0.5 更正 | ⏸ 待消融补齐后 |
+
+**产物落位**：
+- 权重：`data/checkpoints/pusht/lewm-v2-final/`（v2 终版，含 `last.ckpt` 与 `wandb_run_id.txt`；评测用 `policy=pusht/lewm-v2-final`）；`data/checkpoints/pusht-v2-final/lewm/`（逐字节相同的副本）；`data/checkpoints/pusht/lewm-ep4-probe/`（第 5 epoch 末快照，BN 计数 66,385 = 5×13,277 步）
+- 视频：`data/pusht-v2-final/`（94% 那批：50 个 `env_*.mp4` + `pusht_results.txt`）；`data/pusht-v2-ep4-snapshot/`（88% 快照视频；注意该目录的 `pusht_results.txt` 追加了 5 次评测：v1@224 0% / v1@112 4% / v2 94% / 快照 88% ×2）
+- 回归套件：`scripts/probe_*.py`（五连探针可复跑）
+
+**eval 细节备注**：
+- 失败集索引 15/32/38（env_34 为成功集，视频"还想动"是 anytime 达标冻结所致）
+- 成功判定：anytime（达标即冻结），阈值 位置差<20px 且角度差<20°；eval_budget=50 为论文协议（50 帧 @15fps ≈ 3.3s 视频）
+- 扩展预算评测（eval_budget=150）经确认取消，不列入计划（`data/pusht-v2-budget150/` 为中断残留空目录）
+
+---
+
+## 0.5 审计结论（2026-12-15）
+
+**总判断**：优化成功（8GB 笔记本 GPU、~11h，PushT 94% ≈ 论文 96.0±2.83%，在误差范围内持平）；原配方复现为部分完成（TwoRoom 原配方 3ep 达 94%，PushT 从未按原配方完整训练）；各改动的单独贡献尚无法拆分。
+
+### 已核实无问题
+- 2 步链式损失下标正确（`[e0,e1,e2]→e1..e3`；`[e1,e2,ê3]+a1..a3→e4`），回灌 `pred_proj` 输出与 `jepa.rollout()` 一致
+- 训练/评估图像预处理完全一致（spt `ToImage+Resize` 底层即 torchvision v2：先归一化后 bilinear antialias resize）
+- 动作归一化两端一致（原始 2 维列 z-score；ddof 差异可忽略）
+- 权重导出正确（已解包 `_orig_mod`，255 个 key 匹配）；v2 encoder 相对 in21k 初始化相对变化 11.3%（确实被微调）
+- step 级 warmup 1400 + cosine→0 与 dashboard 吻合；探针与 eval 的变换/CEM/成功判定一致
+
+### P0 口径更正
+1. **论文 PushT 基准是 96.0±2.83%（Table 5，3 训练 seed × 50 条轨迹），不是 82%**。外部用官方 checkpoint 复测为 89–93%。→ v2 的 94% 是"持平论文"，不是"超越论文"。
+2. **删除 DeepSeek-V4.1-Flash"背书"**：arXiv 号无法核实，且为 LLM 论文、与视觉世界模型领域不符。相关先例应引用世界模型文献（多步隐空间一致性：TD-MPC 系列；预训练编码器：DINO-WM；PLDM）。
+3. **〔已核实，2026-12-15〕"~10% 算力"口径不成立**：论文附录 E 原文 "However, we train each world model for only 10 epochs. Empirically, we observe that 10 epochs are sufficient to reach the best performance"（PushT 主实验；TwoRoom/Cube/Reacher 同为 10 epochs），附录 D："We use a batch size of 128 with sub-trajectories of size 4"。上游 `config/train/lewm.yaml` 的 `max_epochs: 100` 与论文不符。→ v2（10 epochs, bs128）与论文**训练预算相同**；真实的效率差异只有：112px（encoder 每步约 1/4 token）与 ImageNet-21k 预训练暖启动（未计入算力）。对外口径改为"8GB 笔记本 GPU、论文同等 10 epoch 预算、~8–11h，PushT 94% vs 论文 96.0±2.83%"。附注：论文称 PushT 数据为 20,000 条 episode、平均 196 步，本地 `pusht_expert_train.h5` 为 18,685 条、平均 125 步（2,336,736 帧），差异原因未查明；论文 §3.1 称 predictor 为 6 层 transformer（~10M），附录 D 称"ViT-S backbone"，二者表述不一致（以代码为准：depth=6, heads=16）。
+
+### P1 配置风险
+4. **（已修复）重跑 notebook 会续训并覆盖 v2**：`CKPT_DIR=checkpoints/<TASK>/lewm` 内残留 v2 的 `last.ckpt` + `wandb_run_id.txt`，任何新的 pusht 训练都会从 v2 断点恢复、覆盖 `weights.pt` 并续接 v2 的 wandb 曲线。→ 已将目录改名为 `lewm-v2-final`。新训练前仍需为每个实验设独立目录名。
+5. **预训练 encoder 输入归一化错配（确认的 Bug）**：timm `vit_tiny_patch16_224.augreg_in21k` 期望 mean=std=0.5，管线用 ImageNet 统计量（0.485/0.229）→ 输入约放大 2.2×、各通道偏移 0.07–0.42。v2 解冻微调已适应且训练/评估一致，94% 不受影响；但 v1（冻结）的失败可能部分源于此，"冻结 encoder 是根因"不能单独成立，in21k 暖启动的收益也被低估。后续对照实验保持现状以控制变量，修复单独作为一项实验。
+
+### P2 实验设计漏洞（削弱结论力度）
+6. v1→v2 同时改了 6 处（解冻、链式损失、10ep、eval 分辨率、warmup 长度，外加第 5 条的归一化），94% 无法归因于"算法级改进"（链式损失）→ 需要 `MULTISTEP_WEIGHT=0` 对照。
+7. 单 seed、50 局，且所有决策（224→112、探针门控、v2 设计）都基于同一 seed=42 的 50 局（测试集反复使用）。47/50 的 95% CI ≈ 84–98%；88% vs 94% 不显著 → 发布前用新 seed（如 0/1/2）重评终版、v1、基线。
+8. "5ep 快照 88%"是 10ep cosine 调度的中途快照（LR 未衰减完），**不是**独立 5ep 训练；"cosine 后半段仍有 6% 收益"不成立（在噪声内）。
+9. 评测起点/目标取自训练集轨迹（论文协议同此，可比，但 README 需注明）。
+10. §5.5 第 2 条推理有误：因果 Transformer 对窗口内每个位置都计损失，位置 0 训练的正是"只有 1 帧历史"的情形，predictor 并非"从未见过短序列"。结论"不是主因"仍成立。
+
+### P3 技术债
+11. 每 epoch 覆盖同一个 `weights.pt`，无逐 epoch 权重，画不出"成功率-epoch"曲线。
+12. `eval.py` 结果写到 `data/<task>/`（random 策略写到仓库根目录）：重复评测覆盖视频、追加结果文件，至今靠手动改目录名保存。
+13. Dashboard：LR 面板画的是 `param_groups[0]`（encoder 组 5e-5，注释误写为 heads 组）；"Train vs Val"图 train/val 的 epoch 轴错开一格。
+14. 根目录 `wandb_resume.json` 非 notebook 生成，来源不明。
+15. `mods/`、`scripts/`、v2 notebook、本文档均未入 git；v2 checkpoint 的 `config.json` 依赖 `mods.timm_encoder.TimmViTEncoder`。
+
+---
+
+## 1. 核心结论：为什么"epoch 数"不能直接对比
+
+| | 步数/epoch | 总步数 |
+|---|---|---|
+| 论文（附录 E：10 epochs, bs128, 4 帧窗口） | ~13,934 | ~13.9 万步 |
+| 上游默认配置（`max_epochs=100`，与论文不符） | ~13,934 | ~139 万步 |
+| v2 实际（10 epochs, bs128, 5 帧窗口） | 13,277 | 132,770 步 ≈ **论文同等预算** |
+
+> 〔已核实〕论文 PushT 只训 10 epochs（§0.5 第 3 条）。本节原"约 10% 算力"的结论是拿上游错误的 `max_epochs=100` 当基准得出的，**作废**。
+
+- 口径应写成 **"8GB 笔记本 GPU 上以论文同等 10 epoch 预算、112px、~8–11h 复现 PushT：94%（论文 96.0±2.83%）"**；若用了 in21k 暖启动须注明，并以 v0 从零对照说明其是否必要。
+- 必须附"同等步数下 从零训练 vs 预训练编码器"、"链式损失开/关"的消融，才算站得住（见 §6）。
+- ~~收益前载 / DeepSeek 背书~~（2026-12-15 删除：无法核实且领域不符；"前期取得大部分精度"应以本项目自己的逐 epoch 评测曲线为证）。
+
+## 2. 现状诊断：上一轮 1 epoch 只有 10% 的原因
+
+| # | 问题 | 影响 |
+|---|---|---|
+| 1 | **LR 调度退化**：`warmup = 0.1 × max_epochs = 1`（epoch 级），cosine `T_max = 0→1` → 整个 epoch 都在 warmup，从没进入正常学习区间 | 致命，模型等于"没怎么学" |
+| 2 | **Encoder 冷启动**：ViT 从头训练，前几个 epoch 提取的特征近乎随机，predictor 在垃圾特征上做回归 | JEPA 前期大部分算力在"磨"编码器 |
+| 3 | **吞吐低**：2.27 it/s（224px + 无 compile + 4 workers），1 epoch 需 3.4 小时 | 5 epoch 需 17 小时 |
+| 4 | **数据冗余**：pusht 专家数据 178 万步高度自相似（慢速推块 + frameskip 5） | 每 epoch 有效信息远低于名义值 |
+| 5 | **没用上已有资产**（tworoom checkpoint） | 白扔了已有的视觉特征 |
+
+## 3. 优化杠杆（按性价比排序）
+
+### S 级：预训练编码器（零训练成本、收益最大）
+
+- **首选：`google/vit-tiny-patch16-224`（ImageNet-21k，192 维）**
+  - `vit_hf(pretrained=True)` 一行改动，维度零变化（192 维、12 层、3 头）
+  - 冻结 encoder，只训 projector / predictor
+  - 已验证 `jepa.encode` 总是传 `interpolate_pos_encoding=True`，
+    **训练 112px、评估保持 224px** 完全兼容（eval.py 不动）
+  - ⚠️ 审计更正：实际用的是 timm `vit_tiny_patch16_224.augreg_in21k`（HF 上无 google/vit-tiny），其期望输入归一化为 mean=std=0.5，而管线用 ImageNet 统计量——见 §0.5 第 5 条。v2 实际做法是全程解冻 encoder（ENCODER_LR=5e-5），并非"衰减期解冻末 4 层"
+- **Stretch：`timm` 的 `vit_small_patch14_dinov2.lvd142m`（384 维）**
+  - 特征质量更强（DINOv2 对细粒度定位远好于 ImageNet 监督）
+  - 代价：需在 `mods/` 下新建 timm wrapper（pos embedding 插值）+ `EMBED_DIM` 改 384
+  - 留作 Plan B（环境已确认：timm 1.0.29 已装，无 dinov2 tiny，只有 small）
+
+### S 级：修复 LR 调度
+
+- 改为 **step 级** warmup 300 步，峰值 LR 提到 **5e-4**（冻结编码器后新 head 可 10× LR）
+- cosine 衰减覆盖剩余全部步数
+- 冻结 encoder 时 optimizer 只喂 `requires_grad=True` 的参数（省显存 + 防噪声）
+- 依据：上游 `LinearWarmupCosineAnnealingLR` 按 epoch 调度，1 epoch 训练时整轮都在 warmup——这是短训练失败的直接机理，无需外部背书
+
+### A 级：吞吐翻倍（3.4 h/epoch → 1-1.5 h/epoch）
+
+| 手段 | 预期 |
+|---|---|
+| `IMG_SIZE=112`（仅训练端，eval 保持 224） | 64 tokens vs 256 → encoder 快 3-4× |
+| `torch.compile(mode="reduce-overhead")` | +10-30% |
+| `BATCH_SIZE=128`（112px 下 8GB 放得下，BN 统计更好） | 步数减半 |
+| `NUM_WORKERS=8` + prefetch 4 | 喂饱 GPU |
+
+### A 级：数据去冗余（v1.5 候选，收益未验证）
+
+- 假设：pusht 专家数据 233 万帧（18,685 条 episode）高度自相似，存在"隐性重复"；是否真能提效需实验验证
+- **不要按步降采样**：会破坏 frameskip=5 的 next-step 语义，eval rollout 会错位
+- 正确做法：**按 episode 采样**（整条 episode 保留/丢弃），保留窗口连续性
+- 执行顺序：v1 先不动数据（控制变量）；若 v1 结果仍受数据冗余拖累，再跑 v1.5
+
+### B 级 / C 级
+
+- **优化器**：schedule-free AdamW（比 Prodigy 稳，免调 warmup）——可选
+- **eval 端**：CEM `num_samples=300` 已是论文默认；可试 `solver=adam` 或 horizon 微调
+  （只影响最终成功率数字，不影响训练；若调了必须在 README 声明）
+- **tworoom checkpoint 迁移**：特征风格差太远，收益不确定，放最后测
+
+## 3.5 外部背书（2026-12-15 删除）
+
+> 原节以 "DeepSeek-V4.1-Flash（arXiv:2609.19969）" 作为方案背书。审计结论：该 arXiv 号无法核实，且为 LLM 论文、与视觉世界模型领域不符，**不得用于 README**。原文见 `archive/OPTIMIZATION_PLAN.before-audit-2026-12-15.md`。
+> 应引用的领域内先例：多步隐空间一致性损失（TD-MPC 系列）、冻结预训练视觉编码器的世界模型（DINO-WM）、PLDM。
+
+## 4. 实验矩阵
+
+```mermaid
+flowchart LR
+    A["Stage 0 冒烟 ✅"] --> B["v1 主力 ✅<br/>5 ep 训练完成<br/>eval 0%@224 / 4%@112"]
+    B --> C["根因诊断 ✅<br/>probe_* 五连探针<br/>CEM利用模型盲区"]
+    C --> E["v2 修正重训 ✅<br/>解冻encoder(小LR)<br/>+2步链式损失(算法改进)<br/>10ep @112px 训练完成"]
+    E --> P{"probe_execution ≥70%?<br/>✅ 17/20=85%"}
+    P -->|否| Q["继续加epoch / 调损失权重"]
+    P -->|是| R["完整 eval @112px ✅<br/>94.0%（47/50）"]
+    Q --> E
+    R --> G["README 消融表 + 发布<br/>（⏳ 进行中）"]
+    C -. 可选 .-> D["v0 从零对照 / v1.5 数据管线<br/>（时间允许时补充）"]
+    D --> G
+```
+
+### 各阶段说明与时间估计
+
+| 阶段 | 内容 | 时长 | 目标 |
+|---|---|---|---|
+| Stage 0 冒烟 | 50 步验证 compile + bs128 + 112px 不炸 | ~30 min | ✅ 完成 |
+| v1 主力 | 预训练 tiny 冻结 + 112px + 步级 warmup，5 epochs | ~7 h 实际 | ✅ 训练完成；eval 4%@112（≈随机） |
+| 根因诊断 | probe 五连：cost-ranking / 离线CEM / 真实执行 / 历史帧 / rollout误差 | ~1 h | ✅ 根因锁定：模型多步预测不可靠 |
+| v2 修正 | 解冻 encoder + 2 步链式损失 + 10 ep @112 | ~11 h 实际 | ✅ 探针 85% → 完整 eval 94.0%（47/50） |
+| v0 / v1.5 | 从零对照 / episode 级采样（可选补充） | 视情况 | ⏸ 可选，不阻塞发布 |
+| 收尾 | eval ✅ + README 对比表 + 发布 | ~1 h | ⏳ 进行中 |
+
+> v1 实测 3.7 it/s（冻结编码器），解冻后预计 ~2.5-3 it/s；10 ep ≈ 46-55k 步。
+> 探针脚本即回归测试：重训后先跑三条 probe，真实执行成功率达标再进完整 eval。
+
+## 5. 风险与回退
+
+| 风险 | 回退 |
+|---|---|
+| `torch.compile` + HF ViT + bf16 不兼容/编译慢 | 冒烟阶段直接关掉 compile，损失 10-30% 速度 |
+| bs128 爆 8GB 显存 | 回 bs64（112px 下每 epoch 1.2-2 h，仍可接受） |
+| `google/vit-tiny-patch16-224` 下载失败 | 走 hf-mirror / 代理；或直接上 DINOv2-S（timm 走同一镜像） |
+| 冻结编码器效果不如预期 | 解冻最后 4 层（小 LR 1e-5）微调 |
+| 5e-4 LR 过猛 | 降回 1e-4 重跑（有 last.ckpt 断点续训兜底） |
+
+## 5.5 MPC 失效根因（v1 评估 0% @224 / 4% @112 的完整证据链，2026 诊断）
+
+训练损失健康（pred 0.046 / sigreg 1.16）但 MPC 成功率≈随机。逐一排除后锁定根因。
+
+**证据链**（所有探针脚本在 `scripts/probe_*.py`，可复跑）：
+
+1. **动作归一化无错配**。`get_column_normalizer` 的统计量是 2 维（对 `get_col_data('action')` 即原始 (N,2) 列），窗口 action 是 (4,10)；`Compose` 不吞异常，而训练 69,665 步没崩 ⇒ transform 在窗口化之前按 2 维生效（训练动作被正确 z-score）。CEM 候选直接在 N(0,1) 采样，与 z-score 后训练分布一致 ⇒ 动作流两端一致。
+2. **eval 只有 1 帧历史**。`swm.World` 的 `infos['pixels']` 恒为 `(n_envs, 1, H, W, C)`（实测 step 后仍是 T=1）⇒ `rollout()` 的 H=1，前两步预测只用 1/2 帧历史（〔审计更正〕因果 Transformer 对每个位置都计损失，短历史本就在训练分布内，原"从未见过短序列"的推理不成立）。但喂满 3 帧历史 + 2 个历史动作块的探针成功率仍 3/10 ⇒ **不是主因**。
+3. **代价函数有判别力**（`probe_cost_ranking.py`，112px）：专家动作序列平均排名 3/64，90% 严格优于全部随机候选（专家代价 22 vs 随机 210）⇒ 模型能区分好/坏动作。
+4. **CEM 求解器工作正常**（`probe_cem_offline.py`）：CEM 计划的模型代价 4.01 < 专家 13.84，100% 优于专家 ⇒ 求解器找到了模型眼中的更优解。
+5. **真实执行失败**（`probe_execution.py`）：同样 (state, goal) 对，专家序列真实环境 10/10 成功；CEM 计划仅 3/10 成功，其余把块推飞 46–205px ⇒ **CEM 在利用模型预测误差**（classic adversarial planning：代价函数对 OOD 动作序列的估计失真，argmin 选中的是模型噪声谷）。
+6. **rollout 误差量化**（`probe_rollout_error.py`）：沿专家轨迹 k=1..5 块归一化误差 ~0.45（中位 0.25-0.48），不爆炸但噪声水平与"起点→真值"距离同量级 ⇒ cost 信号被噪声淹没，argmin 不可靠。
+7. **保守 CEM 无效**：var_scale 0.25–0.5、clip ±1、迭代 10 次、topk 60 的网格全部 1–2/10 ⇒ 调求解器救不回来。
+
+**根因结论**：5-epoch 冻结编码器模型的隐空间动态对 5 步 MPC 不够可靠（1 步预测准 ≠ 多步规划准）。分辨率错配（112 训练 / 224 评估）是真实存在的次生问题，但即使 112@112 同样失败。
+
+**✅ v2 修正已验证成功（2026-09-26）**：
+
+| 指标 | v1（5ep 冻结） | v2 探针门控 | v2 完整 eval |
+|---|---|---|---|
+| 探针 1 cost-ranking（专家排名/64） | 3.0 | **1.0**（100% 优于随机） | — |
+| 探针 2 离线 CEM（计划代价 vs 专家） | 4.01 vs 13.84 | **0.52 vs 1.57** | — |
+| 探针 3 真实执行成功率 | 3/10 = 30% | **17/20 = 85%**（门控≥70% ✓） | — |
+| 完整 eval（50 episodes） | 4% | — | **94.0%**（5ep 快照 88.0%） |
+
+〔审计更正〕论文 LeWM PushT 为 **96.0±2.83%**（端到端从零训练，3 训练 seed × 50 条轨迹），原写"~82%"有误；v2 用 **论文同等 10 epoch 预算（112px）+ in21k 暖启动 + 2 步链式损失**达到 94%（单 seed，95% CI ≈ 84–98%），与论文持平。5ep 快照 88.0% vs 终版 94.0% 是同一 cosine 调度的中途/终点对比，差异在噪声内，不构成"后半段收益"的证据。
+
+**v2 修正方案**（多步一致性思路，领域先例见 TD-MPC 系列）：
+
+1. **解冻编码器**：in21k 初始化，encoder 小 LR（~5e-5）+ heads 正常 LR（5e-4），让特征适应 pusht 状态空间；
+2. **新增多步预测损失**：训练时用 predictor 自回归 2–3 步并与真实未来隐变量对比（只多 1–2 次 predictor 前向，算力可忽略），直接压制 rollout 噪声——这是本项目对原论文的改进点（论文只有 1 步损失；〔审计〕思路有领域先例，且**单独贡献尚未经 `MULTISTEP_WEIGHT=0` 消融验证**）；
+3. **10 epochs @ 112px**，评估保持 112px；
+4. **回归测试**：重训后先跑 `probe_cost_ranking` → `probe_cem_offline` → `probe_execution` 三条探针，真实执行成功率 ≥70% 再进完整 eval。
+
+## 6. 发布口径（"不被嘲笑"清单）
+
+- [ ] 标题/README 用**可及性/墙钟**表述（8GB 笔记本 GPU、论文同等 10 epoch、112px、~8–11h），**不写**"~10% of paper compute"（已核实论文即 10 epochs，§0.5 第 3 条）
+- [ ] 结果表述为"持平论文 96.0±2.83%"，不写"超越论文"
+- [ ] ~~README 引用收益前载 / DeepSeek 论据~~（已删除，§3.5）
+- [ ] 附**消融表**：已有 v1 4% vs v2 94%、第 5 epoch 中途快照 88% vs 终版 94%（注明是同一调度的中途快照）；待补 `MULTISTEP_WEIGHT=0` 对照与 v0 从零对照，未补齐则标注缺口
+- [ ] **多 seed 重评**：终版 / v1 / 基线 / random 在新 seed（如 0/1/2）各 50 局上重测，报均值±标准差
+- [x] 附**训练曲线**（WandB `pusht-v2-ep10-bs128-unfrozen-ms-0925-151450`）与 **eval 视频/成功率**（`data/pusht-v2-final/`，94.0%）
+- [ ] 所有偏离论文的改动显式声明：112px 训练+评估、patch16、ImageNet-21k 预训练 encoder（放弃"无预训练表征"设定）、encoder 归一化错配（§0.5 第 5 条）、2 步链式损失、评测起点取自训练集轨迹（论文同协议）
+- [x] 给出完整复现命令（notebook 已具备），注明硬件与墙钟时间
+- [x] pusht random 基线补跑（D7）：**4.0%（2/50）**，seed 42；多 seed 重评时一并重测
+
+## 7. 落地改动清单（notebook）
+
+> 〔审计〕本节是 **v1** 的历史清单，已被 v2 取代；当前配置以 `reproduce-local-pusht.ipynb` 超参 cell 为准（10ep / 112px 训练+评估 / encoder 解冻 ENCODER_LR=5e-5 / HEAD_LR=5e-4 / WARMUP 1400 / NUM_PREDS=2 / MULTISTEP_WEIGHT=0.5）。
+
+1. **超参 cell**：`IMG_SIZE=112`、`BATCH_SIZE=128`、`NUM_WORKERS=8`、`MAX_EPOCHS=5`
+2. **模型 cell**：
+   - `encoder`: `pretrained=True, patch_size=16, image_size=IMG_SIZE`
+   - 冻结：`for p in encoder.parameters(): p.requires_grad = False`
+3. **LeWMModule.configure_optimizers**：
+   - step 级 `LinearLR(warmup=300)` + `CosineAnnealingLR(T_max=总步数-300)`
+   - peak LR `5e-4`；optimizer 只传 `p for p in self.model.parameters() if p.requires_grad`
+4. **训练 cell**：
+   - `model = torch.compile(model, mode="reduce-overhead")`（放冒烟后决定去留）
+   - 新 WandB `run_id`（避免已删除 id 的 CommError）
+5. **eval 不变**：`eval.py --config-name=pusht.yaml policy=pusht/lewm`（224px 自动兼容）
+
+## 8. v1.5 实现细则：数据管线工程化（护盘 + 喂饱 GPU）
+
+> **定位**：只换"数据供给层"，**不改动 v1/v0/v2 任何主线训练超参**（模型、LR、损失、分辨率策略全部不变）。
+> **前提**：必须在 v1 正式训练结束后执行——预处理要独占磁盘 I/O，不能与训练抢带宽。
+
+### 8.1 动机（已确诊）
+
+v1 实测为 I/O-bound：磁盘随机读满载（2-3 GB/s）、CPU 50-84%（解压+resize）、GPU 忙占比 ~15%（显存仅 1GB）。
+瓶颈链：`磁盘随机读放大 → 解压 → 224→112 resize → GPU 秒算 → 空转等待`。
+
+### 8.2 三步方案与读盘量化（5 epochs）
+
+| 步骤 | 内容 | 读盘量 |
+|---|---|---|
+| 现状 | 43GB 224px 随机读 + 每轮 resize | ~200-300 GB |
+| ① 112px 预处理数据集 | 一次性读 43GB → 存 ~10-12GB 新 h5 | **~50-100 GB** |
+| ② 局部化采样（块级打乱） | 打乱"窗口块"顺序、块内顺序读，每个 batch 混合多个 episode | **显著低于全随机读** |
+| ③ 像素列 RAM 缓存（〔审计〕不可行） | 10-12GB 是**压缩后**大小；解压后 112px 像素 = 2,336,736×112×112×3 ≈ **88GB**，30GB 内存放不下 | 仅能缓存压缩块、读时解压，收益待 D2 测量 |
+
+做完 ①② 后预期训练提速且对硬盘更友好；具体提速以 D2 实测为准（原"6-8 it/s"为未验证估计）。
+
+### 8.3 预处理数据集设计（待实现）
+
+- 输入 `data/pusht_expert_train.h5`；输出 `data/pusht_expert_train_112.h5`
+- pixels 列逐帧 resize 到 112×112，其余列（action/ep_len/ep_offset/episode_idx/proprio/state/step_idx）原样拷贝
+- 〔审计〕**存 uint8 原始像素（归一化之前）**：resize 是线性运算，与 ImageNet 归一化可交换，故"先 float resize 再取整存 uint8"与训练端"先归一化再 resize"仅差 uint8 取整误差（≤0.5/255，归一化后 ≤≈0.009）；且保留了日后修复 encoder 归一化 Bug（§0.5 第 5 条）的自由度
+- resize 用与训练端完全相同的 torchvision v2 `Resize(112, bilinear, antialias=True)`，在 float 上计算后 round
+- 压缩沿用原文件的 hdf5plugin 过滤器；预期 ~10-12GB
+- **训练侧改动**：`dataset_file` 指向新文件；保留 Resize transform（112→112 为恒等，D4 验证）
+- **eval 不受影响**：eval.py 读的是原始 224px 文件（`datasets/pusht_expert_train.h5`）——原 43GB 文件必须保留
+- ⚠️ 预处理只改变输入分辨率供给方式，不改 `IMG_SIZE=112` 的训练语义
+
+### 8.4 episode 级采样（待实现）
+
+- 〔审计〕h5 已有 `ep_offset` / `ep_len` 列（18,685 条 episode），直接用作 episode 边界
+- 〔审计〕**不能让一个 batch 只来自一条 episode**：SIGReg（按 batch 估计分布是否为各向同性高斯）与 projector/pred_proj 的 BatchNorm 都假设 batch 近似 iid；整批取自同一 episode 会严重偏置。做法：窗口按块（与 HDF5 chunk 对齐）打乱，块内顺序读，用 shuffle buffer 让每个 batch 混合多个块/episode
+- 训练侧：局部化读取 + batch 内多 episode 混合（替代原"episode 顺序打乱 + episode 内顺序读"）
+- **顺带修复一个严谨性问题**：train/val 划分改为**按 episode**（现 random_split 按样本划分，同一 episode 会同时出现在 train/val，存在泄漏）——注意这属于数据侧改进，要在 README 声明
+- 〔审计〕该泄漏只让 **val loss** 偏乐观；94% 是闭环环境成功率，不受影响。改划分后 val 曲线与 v2 历史曲线不可直接比较
+- ⚠️ 窗口语义不变：`num_steps × frameskip` 的窗口必须完整落在同一 episode 内
+
+### 8.5 吞吐测量（`scripts/bench_dataloader.py`）
+
+两个上限测量，判断剩余瓶颈：
+
+| Phase | 测什么 | 解读 |
+|---|---|---|
+| data | 纯迭代 loader（不跑模型）| 数据供给 it/s 上限 |
+| gpu | 固定 batch 循环前向+反向 | GPU 计算每步耗时 |
+
+对比结论：
+- 数据上限 ≈ 当前训练 it/s → I/O-bound → 做 ①/②
+- 计算上限 ≈ 数据上限 → 已平衡
+- 计算上限 ≪ 数据上限 → GPU-bound → 把省下的计算量加回（解冻/升分辨率/v2）
+
+### 8.6 长期工程纪律（写进 README）
+
+1. **数据预处理一次、复用多次**：训练循环内绝不重复 decode/resize
+2. **采样顺序局部化**：episode 级采样为默认，不做全随机跳读
+3. **磁盘吞吐纳入监控**：每次实验观察 `hardware/disk_read_mb_s`（HardwareMonitor 已记录）
+4. **train/val 按 episode 划分**：防泄漏
+
+## 9. 执行顺序（实际进度）
+
+```
+v1 训练 ✅ → v1 eval ✅（4%@112）→ 根因诊断 ✅ → v2 重训 ✅（10ep @112）
+→ probe 门控 ✅（85%）→ 完整 eval ✅（94.0%）→ 全项目审计 ✅（2026-12-15，§0.5）
+→ 文档更正 ✅ → v2 产物隔离 ✅ → D1 预处理 ✅ → D2 吞吐 ✅ → D3 按 episode 划分 ✅ → D4 等价验证 ✅ → D7 random 基线 ✅
+→ notebook 接入 v1.5 管线 ✅（DATA_PIPELINE='v15'；EXP_NAME 自动命名独立 CKPT_DIR；wandb run id 启动前强制校验）
+→ 【当前】训练 #1 `v15-ms0.0-ep10`（链式损失消融）运行中：2026-12-15 21:50 启动，wandb `pusht-v15-ms0.0-ep10-bs128-1215-215055`，稳态 4.42 it/s（v2 为 3.3，×1.34），预计 12-16 ~06:00 结束；日志 `data/runs/v15-ms0.0-ep10.log`
+→ 下一轮待定（因论文即 10 epochs，v0 从零对照的价值上升）：v15-ms0.5-ep10（v2 配方 + 新管线）或 v0 从零（112px，无 in21k）；每次启动先核对 wandb run id
+→ 多 seed 重评 → README + 发布（§6 清单）
+```
+
+v1.5 不改主线超参，只优化数据供给；其收益（提速 + 护盘）惠及 v0/v2 及所有后续实验。
+
+## 8.7 v1.5 实测结果（2026-12-15）
+
+原始记录：`data/v15-results/`（d1_preprocess.log / d2_results.jsonl / d2.log / d4_results.json / d7_random.log）。
+
+**D1 预处理**（`scripts/preprocess_112.py`）：2,336,736 帧，6.4 min（~6,150 帧/s，GPU resize），46.30GB → **7.25GB**（`data/pusht_expert_train_112.h5`，Blosc-lz4，chunk 100 帧，存归一化前 uint8）；64 帧随机抽查逐字节一致，其余列逐元素一致。
+
+**D3 划分与采样**（`mods/episode_data.py`）：
+- 旧 `random_split`：val 中 **100%** 的 episode 同时出现在 train（泄漏确认）
+- `episode_split`：18,685 条 episode 按 9:1 划分，train/val episode 重叠 0；train 1,698,862 / val 189,434 窗口
+- `LocalityBatchSampler`：每 epoch 每个训练窗口恰好一次；run_len=1 时与全随机同分布
+- 发现：`_load_slice` 每个窗口读连续 25 帧再 `[::5]` 抽 5 帧（读放大 5×），且以 100 帧 chunk 为解压单位——这是原管线 I/O 重的直接原因
+
+**D4 等价验证**（`scripts/verify_pipeline_equiv.py`，512 个窗口）：
+
+| 检查 | 结果 |
+|---|---|
+| 归一化后像素差 | max **0.008754**（理论上界 0.5/255/0.224 = 0.008754，恰好贴界）/ mean 0.0009 |
+| 112 文件上 Resize(112) | 恒等（逐元素相等） |
+| action/proprio/state、z-score 统计量 | 逐元素相等 |
+| v2 终版模型 emb 相对差 | **0.085%**；1 步损失 0.001839 vs 0.001841，2 步 0.002535 vs 0.002534 |
+
+→ 112 预处理文件与原管线**语义等价** ✅
+
+**采样器对 batch 统计的影响**（同一 v2 模型、12 batch 平均）：
+
+| run_len | episode/batch | SIGReg（batch 级） | projector BN 均值偏离 |
+|---|---|---|---|
+| 1（全随机） | 127 | **1.41**±0.07 | 0.072 |
+| 4 | 37.8 | 3.63±0.36（2.6×） | 0.138 |
+| 8 | 21.9 | 5.44±0.59（3.9×） | 0.169 |
+
+→ **局部化采样会改变训练目标**：batch 内相关样本让 SIGReg 把"假非高斯"当成要惩罚的信号，BN 统计也偏移。**训练一律 run_len=1**；局部化采样只保留为工具，不用于训练。
+
+**D2 吞吐**（`scripts/bench_dataloader.py`，8 workers，bs128，150 批，热缓存）：
+
+| 配置 | 数据上限 |
+|---|---|
+| 原管线：224 文件 + sample 划分 + 随机 | **4.39 it/s** |
+| 224 文件 + episode 划分 + run_len 8 | 4.86 it/s（+11%） |
+| 112 文件 + sample 划分 + 随机 | 16.84 it/s |
+| **112 文件 + episode 划分 + 随机（推荐）** | **19.48 it/s** |
+| 112 文件 + episode + run_len 4 / 8 | 20.85 / 21.42 it/s（仅 +7–10%） |
+| GPU 计算上限（v2 训练步，bf16，**未** compile，固定 batch） | **4.78 it/s** |
+
+解读：
+- 原管线数据上限（4.39）≈ GPU 上限（4.78），两侧同时吃紧；v2 实际 3.3 it/s 还叠加了 worker 解码与主进程的 CPU 争用、Lightning/日志/验证开销
+- 换 112 文件后数据侧有 ~4× 余量，训练完全转为 GPU-bound。**预期提速约 1.3–1.5×**（≈3.3 → 4.3–5 it/s，10ep 约 11h → 7.5–8.5h），须在真实训练中确认；原文档"6-8 it/s"不成立
+- 112 文件 7.25GB 可被 30GB 内存的页缓存完全容纳（224 文件 46GB 不能）——这是真实收益的一部分；冷缓存首轮会慢一些
+- 局部化采样收益仅 7–10%，且扭曲 SIGReg（见上），放弃代价极小
+
+**D7 random 基线**：seed 42、50 局，**4.0%（2/50，成功集 19/28）**，14 s。v1@112 的 4% 与随机无异；1ep 原配方 10% 仅略高于随机。
+
+**notebook 接入（2026-12-15 ✅）**：`reproduce-local-pusht.ipynb` 新增 `DATA_PIPELINE`（'v15' 默认 / 'legacy' 逐位复现 v2 原管线）与 `EXP_NAME`（= `{DATA_PIPELINE}-ms{MULTISTEP_WEIGHT}-ep{MAX_EPOCHS}[-{EXP_TAG}][-smoke]`，改超参即自动换目录）。`CKPT_DIR = checkpoints/<TASK>/lewm-<EXP_NAME>/`；评测 `policy=<TASK>/lewm-<EXP_NAME>`。归一化保持 ImageNet（控制变量）。改前原版：`archive/notebooks/reproduce-local-pusht.before-v15-2026-12-15.ipynb`（代码区的历史输出仍是 v2 那次运行的记录）。
+
+**wandb run id 规则（每次训练启动前强制校验，cell 22）**：
+
+| 目录状态 | 行为 |
+|---|---|
+| 无 id、无 last.ckpt | 新实验，新建 id `<TASK>-<EXP_NAME>-bs<BS>-<时间戳>` |
+| 有 id、有 last.ckpt、id 含 EXP_NAME | 断线续训，复用 id |
+| 有 id、无 last.ckpt | **拒绝**（首个断点前中断的半截 run；人工删 id 文件后重跑） |
+| 有 last.ckpt、无 id | **拒绝**（来源不明） |
+| id 不含 EXP_NAME | **拒绝**（目录被拷贝/改名，防串 run） |
+
+已在临时目录逐一测试 5 种情况，行为符合预期；数据单元（cell 1–13）离线试跑通过（train 1,698,862 / val 189,434，13,272 批/epoch）。

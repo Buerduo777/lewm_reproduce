@@ -4,7 +4,7 @@
 
 > **本仓库是对原始 [lucas-maes/le-wm](https://github.com/lucas-maes/le-wm) 的复现，新增了：**
 > - `reproduce.ipynb`：兼容 Mac（MPS）和 Google Colab（T4 GPU）的完整复现 notebook
-> - `ANALYSIS.md`：中文技术解析文档（含 Mermaid 架构图、算法推导）
+> - `docs/ANALYSIS.md`：中文技术解析文档（含 Mermaid 架构图、算法推导）
 > - `CLAUDE.md`：双语项目指引（面向 Claude Code）
 > - 完整的环境配置踩坑记录与解决方案
 

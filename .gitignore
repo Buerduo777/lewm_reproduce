@@ -29,3 +29,8 @@ LECTURE-LeWM-JEPA.html
 LECTURE-LeWM-JEPA.md
 LECTURE-LeWM-JEPA.pdf
 PROBLEMSET-LeWM-JEPA.md
+
+# 输出大文件
+outputs/
+# 来源不明的 wandb 续接记录（非 notebook 生成）
+wandb_resume.json

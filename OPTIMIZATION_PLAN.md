@@ -500,5 +500,5 @@ A 其它探针：专家排名 1.0/64；离线 CEM 0.60 vs 专家 1.27。
 结论：
 1. **预训练 encoder 对 10 epoch 终点不是必需的**：A 89.5±3.8 vs B 92.0±3.7，差 2.5 pp，Welch t≈0.9，不显著。
 2. **预训练的价值在前期**：第 1 epoch 82% vs 28%（重校准后），B 在 ep1 已达 A 在 ep4–5 的水平；短预算（≤5 epoch）下预训练很关键。
-3. **复现结论升级**：A 是最接近论文配方的 PushT 模型（从零、10 epoch、bs128），偏差仅为 112px、2 步链式损失、step 级 warmup+cosine 与两组 LR、v1.5 管线 → **89.5±3.8%，比论文 96.0±2.83 低 ~6.5 pp**。候选原因：112px（论文 224）、从零 encoder 的 LR 只有 5e-5（为预训练 encoder 设定，对从零偏低）、单个训练 seed。
+3. **复现结论升级**：A 是最接近论文配方的 PushT 模型（从零、10 epoch、bs128），偏差为 112px、2 步链式损失、step 级 warmup+cosine、heads LR 5e-4（上游 5e-5）、v1.5 管线 → **89.5±3.8%，比论文 96.0±2.83 低 ~6.5 pp**。候选原因：112px（论文 224）、单个训练 seed、评测 std 只含评测 seed。注：上游 `config/train/lewm.yaml` 全部参数 LR=5e-5，A 的 encoder LR 与之相同；偏离论文的是 heads LR 5e-4（10×）与 step 级调度。
 4. **BN 滞后只影响中途快照**：随 LR 衰减自愈——第 1/2/3 epoch 的 projector 均值偏差 0.82/0.20/0.15 std，终版 eval 模式 val SIGReg 1.41 正常，终版无需重校准。评测中途快照（尤其从零模型）应先重校准。重校准快照：`data/checkpoints/pusht/lewm-v15-ms0.5-ep10-scratch/epochs-bnrecal/ep0{1,2,3}`。

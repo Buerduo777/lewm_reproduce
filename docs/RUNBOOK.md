@@ -82,17 +82,12 @@ python scripts/run_eval.py --summary
 
 `v2-final seed 42` 若与历史 94.0% 不同，说明 CEM 规划本身有不可复现的随机性——请把两次数字都记下来告诉我。
 
-## 第 7 步：启动下一轮训练（二选一）
+## 第 7 步：启动下一轮训练（先 B 后 A，2026-12-16 定）
 
-**A. v0 从零对照（推荐）**：112px、encoder 随机初始化，其它与 v2 配方相同 → 回答"ImageNet-21k 预训练是否必要"
-
-```bash
-test ! -e data/checkpoints/pusht/lewm-v15-ms0.5-ep10-scratch && echo "OK：目录不存在，将新建 run id"
-nohup setsid python scripts/run_notebook_headless.py --set PRETRAINED_ENCODER=False \
-    > data/runs/v15-ms0.5-ep10-scratch.log 2>&1 < /dev/null &
-```
-
-**B. v2 配方 + 新管线**：与训练 #1 构成同管线对照（只差链式损失）
+**B. v2 配方 + 新管线（下一轮）**：`v15-ms0.5-ep10`，与 v2 设置完全相同、只换 v1.5 管线 →
+(1) 与训练 #1 构成同管线对照（只差链式损失），给出链式损失的干净贡献；
+(2) 检验新管线能否复现 94%——它是之后所有实验（含 A）的对比基准；
+(3) 附带 v2 配方的逐 epoch 成功率曲线。
 
 ```bash
 test ! -e data/checkpoints/pusht/lewm-v15-ms0.5-ep10 && echo "OK：目录不存在，将新建 run id"
@@ -100,10 +95,18 @@ nohup setsid python scripts/run_notebook_headless.py \
     > data/runs/v15-ms0.5-ep10.log 2>&1 < /dev/null &
 ```
 
+**A. v0 从零对照（B 之后）**：`v15-ms0.5-ep10-scratch`，encoder 随机初始化，其它同 B → 回答"ImageNet-21k 预训练是否必要"（论文为从零训练）
+
+```bash
+test ! -e data/checkpoints/pusht/lewm-v15-ms0.5-ep10-scratch && echo "OK：目录不存在，将新建 run id"
+nohup setsid python scripts/run_notebook_headless.py --set PRETRAINED_ENCODER=False \
+    > data/runs/v15-ms0.5-ep10-scratch.log 2>&1 < /dev/null &
+```
+
 ### 启动后 5 分钟内的检查清单（每次训练都做）
 
 ```bash
-EXP=v15-ms0.5-ep10-scratch                       # 方案 B 改成 v15-ms0.5-ep10
+EXP=v15-ms0.5-ep10                               # 方案 A 改成 v15-ms0.5-ep10-scratch
 LOG=data/runs/$EXP.log
 grep -E "^\[wandb\]|实验名|encoder 初始化|FAILED|Traceback|RuntimeError" $LOG
 cat data/checkpoints/pusht/lewm-$EXP/wandb_run_id.txt
@@ -113,7 +116,7 @@ tr '\r' '\n' < $LOG | grep -E "^Epoch 0:" | tail -1 | cut -c1-110
 逐项核对：
 1. `[wandb] 新实验：新建 run id = pusht-<实验名>-bs128-<时间>`，且 id 里的实验名与 `实验名：` 一行一致；
 2. `[wandb] project=lewm id=... CKPT_DIR=...` 中的目录是本实验目录（不是 `lewm-v2-final`）；
-3. 方案 A 应显示 `encoder 初始化：随机初始化（v0 从零对照）`；
+3. `encoder 初始化：` 一行——方案 B 应为 `ImageNet-21k 预训练`，方案 A 应为 `随机初始化（v0 从零对照）`；
 4. 吞吐：训练 #1 为 4.42 it/s；本轮 `LossHistory` 不再每步同步，预期持平或更快（请记下数字）；
 5. 第 1 个 epoch 结束后（约 50 分钟）：`val/sigreg_loss` 应在 1–2 左右（训练 #1 是 42，已修复），
    并出现 `<CKPT_DIR>/epochs/ep01/`。

@@ -82,6 +82,7 @@
 19. **（已修，下一轮生效）P3-11/13 与 CPU 瓶颈**：`LossHistory` 原每步对 4 个指标 `.cpu()`（每步强制 GPU 同步）→ 改为每 50 步采样；新增逐 epoch 权重快照 `<CKPT_DIR>/epochs/epNN/`（`policy=<TASK>/lewm-<EXP>/epochs/ep05` 可直接评测）；LR 面板画两个参数组；val 横轴改为"已完成 epoch 数"；dashboard 存 `<CKPT_DIR>/training_dashboard.png`。已用模拟 trainer + 临时目录测试。
 20. **（已做）P3-12 统一评测脚本** `scripts/run_eval.py`：每次评测在临时沙箱（软链接 datasets/checkpoints/eval.py/config）里跑，结果整体移到 `data/evals/<policy>-img<size>-seed<k>/`，已存在则拒绝覆盖，成功率追加到 `data/evals/summary.jsonl`（`--summary` 出均值±标准差表）。
 21. **无头运行输出副本**：`scripts/run_notebook_headless.py` 现按单元捕获输出（含图、报错），增量写 `data/runs/<EXP>.ipynb`，并存启动时快照 `<EXP>.source.ipynb`；`--from-log` 可从旧日志还原（训练 #1 用此方式，快照已存 `data/runs/v15-ms0.0-ep10.source.ipynb`）。
+22. **（2026-12-16 发现）从零 encoder 的 BN 运行统计量滞后**：训练 A（`v15-ms0.5-ep10-scratch`）第 1 epoch 末 val pred1=0.31、SIGReg=50（train 0.022 / 1.28）。CPU 诊断：eval 模式下训练集同样坏（非过拟合）；BN 改用 batch 统计量即正常（0.023 / 1.35）；projector BN 的 running_mean 与真实均值差 ≈0.82 std（B 仅 0.05）→ 从零 encoder 在高 LR 下 pre-BN 特征均值快速漂移，BN 在训练中把它减掉（无感），EMA(momentum 0.1) 跟不上 → **规划（eval 模式）会用错误的统计量**。precise-BN 重校准（`scripts/recalibrate_bn.py`，冻结权重、用训练 episode 重估统计量）后恢复 0.022 / 1.69。处理：A 终版先按原样评测（LR→0 时可能自行追上）；若 eval 模式 val 指标仍异常，则 A、B **同样**重校准后再比，两种数字都报告。
 
 ---
 
